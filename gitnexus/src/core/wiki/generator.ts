@@ -102,7 +102,7 @@ export class WikiGenerator {
   private repoPath: string;
   private storagePath: string;
   private wikiDir: string;
-  private lbugPath: string;
+  private repoId: string;
   private llmConfig: LLMConfig;
   private maxTokensPerModule: number;
   private concurrency: number;
@@ -113,7 +113,7 @@ export class WikiGenerator {
   constructor(
     repoPath: string,
     storagePath: string,
-    lbugPath: string,
+    repoId: string,
     llmConfig: LLMConfig,
     options: WikiOptions = {},
     onProgress?: ProgressCallback,
@@ -121,7 +121,7 @@ export class WikiGenerator {
     this.repoPath = repoPath;
     this.storagePath = storagePath;
     this.wikiDir = path.join(storagePath, WIKI_DIR);
-    this.lbugPath = lbugPath;
+    this.repoId = repoId;
     this.options = options;
     this.llmConfig = llmConfig;
     this.maxTokensPerModule = options.maxTokensPerModule ?? DEFAULT_MAX_TOKENS_PER_MODULE;
@@ -229,7 +229,7 @@ export class WikiGenerator {
 
     // Init graph
     this.onProgress('init', 2, 'Connecting to knowledge graph...');
-    await initWikiDb(this.lbugPath);
+    await initWikiDb(this.repoId);
 
     let result: WikiRunResult;
     try {

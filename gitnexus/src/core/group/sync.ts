@@ -1,7 +1,6 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
-import { initLbug, closeLbug, executeParameterized } from '../lbug/pool-adapter.js';
+import { initFalkor, closeFalkor, executeParameterized } from '../falkor/falkor-adapter.js';
 import { readRegistry, type RegistryEntry } from '../../storage/repo-manager.js';
 import type { GroupConfig, RepoHandle, RepoSnapshot, StoredContract, CrossLink } from './types.js';
 import { HttpRouteExtractor } from './extractors/http-route-extractor.js';
@@ -87,9 +86,8 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
         }
 
         const poolId = handle.id;
-        const lbugPath = path.join(handle.storagePath, 'lbug');
         try {
-          await initLbug(poolId, lbugPath);
+          await initFalkor();
           openPoolIds.push(poolId);
 
           const executor: CypherExecutor = (query, params) =>
@@ -132,13 +130,12 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
             }
           }
 
-          const metaPath = path.join(handle.storagePath, 'meta.json');
           try {
-            const raw = await fs.readFile(metaPath, 'utf-8');
-            const m = JSON.parse(raw) as { indexedAt?: string; lastCommit?: string };
+            const { loadRepoMeta } = await import('../falkor/falkor-adapter.js');
+            const m = await loadRepoMeta(handle.id);
             repoSnapshots[groupPath] = {
-              indexedAt: m.indexedAt || '',
-              lastCommit: m.lastCommit || '',
+              indexedAt: m?.indexedAt || '',
+              lastCommit: m?.lastCommit || '',
             };
           } catch {
             const e = entries.find((en) => en.name === regName);
@@ -152,8 +149,8 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
         }
       }
     } finally {
-      for (const id of [...new Set(openPoolIds)]) {
-        await closeLbug(id).catch(() => {});
+      if (openPoolIds.length > 0) {
+        await closeFalkor().catch(() => {});
       }
     }
   }

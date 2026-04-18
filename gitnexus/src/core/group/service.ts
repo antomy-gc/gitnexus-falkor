@@ -190,9 +190,9 @@ export class GroupService {
     for (const [repoPath, registryName] of Object.entries(config.repos)) {
       try {
         const repoObj = await this.port.resolveRepo(registryName);
-        const metaPath = pathMod.join(repoObj.storagePath, 'meta.json');
-        const metaRaw = await fsp.readFile(metaPath, 'utf-8').catch(() => '{}');
-        const meta = JSON.parse(metaRaw) as { lastCommit?: string; indexedAt?: string };
+        const { loadRepoMeta } = await import('../falkor/falkor-adapter.js');
+        const metaData = await loadRepoMeta(registryName);
+        const meta = { lastCommit: metaData?.lastCommit, indexedAt: metaData?.indexedAt };
 
         const staleness = meta.lastCommit
           ? checkStaleness(repoObj.repoPath, meta.lastCommit)

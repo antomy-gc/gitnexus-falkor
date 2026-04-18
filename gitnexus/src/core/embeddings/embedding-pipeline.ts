@@ -2,10 +2,10 @@
  * Embedding Pipeline Module
  *
  * Orchestrates the background embedding process:
- * 1. Query embeddable nodes from LadybugDB
+ * 1. Query embeddable nodes from FalkorDB
  * 2. Generate text representations
  * 3. Batch embed using transformers.js
- * 4. Update LadybugDB with embeddings
+ * 4. Update FalkorDB with embeddings
  * 5. Create vector index for semantic search
  */
 
@@ -35,7 +35,7 @@ const isDev = process.env.NODE_ENV === 'development';
 export type EmbeddingProgressCallback = (progress: EmbeddingProgress) => void;
 
 /**
- * Query all embeddable nodes from LadybugDB
+ * Query all embeddable nodes from FalkorDB
  * Uses table-specific queries (File has different schema than code elements)
  */
 const queryEmbeddableNodes = async (
@@ -110,41 +110,14 @@ const batchInsertEmbeddings = async (
  * Create the vector index for semantic search
  * Now indexes the separate CodeEmbedding table
  */
-let vectorExtensionLoaded = false;
-
 const createVectorIndex = async (
-  executeQuery: (cypher: string) => Promise<any[]>,
-): Promise<void> => {
-  // LadybugDB v0.15+ requires explicit VECTOR extension loading (once per session)
-  if (!vectorExtensionLoaded) {
-    try {
-      await executeQuery('INSTALL VECTOR');
-      await executeQuery('LOAD EXTENSION VECTOR');
-      vectorExtensionLoaded = true;
-    } catch {
-      // Extension may already be loaded — CREATE_VECTOR_INDEX will fail clearly if not
-      vectorExtensionLoaded = true;
-    }
-  }
-
-  const cypher = `
-    CALL CREATE_VECTOR_INDEX('CodeEmbedding', 'code_embedding_idx', 'embedding', metric := 'cosine')
-  `;
-
-  try {
-    await executeQuery(cypher);
-  } catch (error) {
-    // Index might already exist
-    if (isDev) {
-      console.warn('Vector index creation warning:', error);
-    }
-  }
-};
+  _executeQuery: (cypher: string) => Promise<any[]>,
+): Promise<void> => {};
 
 /**
  * Run the embedding pipeline
  *
- * @param executeQuery - Function to execute Cypher queries against LadybugDB
+ * @param executeQuery - Function to execute Cypher queries against FalkorDB
  * @param executeWithReusedStatement - Function to execute with reused prepared statement
  * @param onProgress - Callback for progress updates
  * @param config - Optional configuration override
@@ -246,7 +219,7 @@ export const runEmbeddingPipeline = async (
       // Embed the batch
       const embeddings = await embedBatch(texts);
 
-      // Update LadybugDB with embeddings
+      // Update FalkorDB with embeddings
       const updates = batch.map((node, i) => ({
         id: node.id,
         embedding: embeddingToArray(embeddings[i]),
@@ -321,6 +294,19 @@ export const runEmbeddingPipeline = async (
  * @param maxDistance - Maximum distance threshold (default: 0.5)
  * @returns Array of search results ordered by relevance
  */
+const cosineSimilarity = (a: number[], b: number[]): number => {
+  let dot = 0,
+    magA = 0,
+    magB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    magA += a[i] * a[i];
+    magB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(magA) * Math.sqrt(magB);
+  return denom === 0 ? 0 : dot / denom;
+};
+
 export const semanticSearch = async (
   executeQuery: (cypher: string) => Promise<any[]>,
   query: string,
@@ -331,37 +317,34 @@ export const semanticSearch = async (
     throw new Error('Embedding model not initialized. Run embedding pipeline first.');
   }
 
-  // Embed the query
   const queryEmbedding = await embedText(query);
   const queryVec = embeddingToArray(queryEmbedding);
-  const queryVecStr = `[${queryVec.join(',')}]`;
 
-  // Query the vector index on CodeEmbedding to get nodeIds and distances
-  const vectorQuery = `
-    CALL QUERY_VECTOR_INDEX('CodeEmbedding', 'code_embedding_idx', 
-      CAST(${queryVecStr} AS FLOAT[${queryVec.length}]), ${k})
-    YIELD node AS emb, distance
-    WITH emb, distance
-    WHERE distance < ${maxDistance}
-    RETURN emb.nodeId AS nodeId, distance
-    ORDER BY distance
-  `;
+  const embRows = await executeQuery(
+    'MATCH (e:`CodeEmbedding`) RETURN e.nodeId AS nodeId, e.embedding AS embedding',
+  );
 
-  const embResults = await executeQuery(vectorQuery);
+  if (embRows.length === 0) return [];
 
-  if (embResults.length === 0) {
-    return [];
+  const scored: Array<{ nodeId: string; distance: number }> = [];
+  for (const row of embRows) {
+    const nodeId = row.nodeId ?? row[0];
+    const embedding = row.embedding ?? row[1];
+    if (!nodeId || !Array.isArray(embedding)) continue;
+    const distance = 1 - cosineSimilarity(queryVec, embedding as number[]);
+    if (distance < maxDistance) scored.push({ nodeId: String(nodeId), distance });
   }
 
-  // Group results by label for batched metadata queries
+  scored.sort((a, b) => a.distance - b.distance);
+  const topK = scored.slice(0, k);
+  if (topK.length === 0) return [];
+
   const byLabel = new Map<string, Array<{ nodeId: string; distance: number }>>();
-  for (const embRow of embResults) {
-    const nodeId = embRow.nodeId ?? embRow[0];
-    const distance = embRow.distance ?? embRow[1];
-    const labelEndIdx = nodeId.indexOf(':');
-    const label = labelEndIdx > 0 ? nodeId.substring(0, labelEndIdx) : 'Unknown';
+  for (const item of topK) {
+    const labelEndIdx = item.nodeId.indexOf(':');
+    const label = labelEndIdx > 0 ? item.nodeId.substring(0, labelEndIdx) : 'Unknown';
     if (!byLabel.has(label)) byLabel.set(label, []);
-    byLabel.get(label)!.push({ nodeId, distance });
+    byLabel.get(label)!.push(item);
   }
 
   // Batch-fetch metadata per label

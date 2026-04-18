@@ -1,14 +1,9 @@
-/**
- * Repository Manager
- *
- * Manages GitNexus index storage in .gitnexus/ at repo root.
- * Also maintains a global registry at ~/.gitnexus/registry.json
- * so the MCP server can discover indexed repos from any cwd.
- */
-
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import type { RepoMetaData } from '../core/falkor/falkor-adapter.js';
+
+const getFalkor = () => import('../core/falkor/falkor-adapter.js');
 
 export interface RepoMeta {
   repoPath: string;
@@ -27,14 +22,10 @@ export interface RepoMeta {
 export interface IndexedRepo {
   repoPath: string;
   storagePath: string;
-  lbugPath: string;
   metaPath: string;
   meta: RepoMeta;
 }
 
-/**
- * Shape of an entry in the global registry (~/.gitnexus/registry.json)
- */
 export interface RegistryEntry {
   name: string;
   path: string;
@@ -44,281 +35,168 @@ export interface RegistryEntry {
   stats?: RepoMeta['stats'];
 }
 
-const GITNEXUS_DIR = '.gitnexus';
+const repoIdFromPath = (repoPath: string): string => path.basename(path.resolve(repoPath));
 
-// ─── Local Storage Helpers ─────────────────────────────────────────────
+const toRepoMeta = (d: RepoMetaData): RepoMeta => ({
+  repoPath: d.repoPath,
+  lastCommit: d.lastCommit,
+  indexedAt: d.indexedAt,
+  stats: {
+    files: d.files,
+    nodes: d.nodes,
+    edges: d.edges,
+    communities: d.communities,
+    processes: d.processes,
+    embeddings: d.embeddings,
+  },
+});
 
-/**
- * Get the .gitnexus storage path for a repository
- */
-export const getStoragePath = (repoPath: string): string => {
-  return path.join(path.resolve(repoPath), GITNEXUS_DIR);
+const toMetaData = (meta: RepoMeta): RepoMetaData => ({
+  repoPath: meta.repoPath,
+  lastCommit: meta.lastCommit,
+  indexedAt: meta.indexedAt,
+  files: meta.stats?.files,
+  nodes: meta.stats?.nodes,
+  edges: meta.stats?.edges,
+  communities: meta.stats?.communities,
+  processes: meta.stats?.processes,
+  embeddings: meta.stats?.embeddings,
+});
+
+const ensureFalkor = async () => {
+  const { isFalkorReady, initFalkor } = await getFalkor();
+  if (!isFalkorReady()) await initFalkor();
 };
 
-/**
- * Get paths to key storage files
- */
+// kept for callers that still reference it (e.g. AGENTS.md generation)
+export const getStoragePath = (repoPath: string): string =>
+  path.join(path.resolve(repoPath), '.gitnexus');
+
 export const getStoragePaths = (repoPath: string) => {
   const storagePath = getStoragePath(repoPath);
-  return {
-    storagePath,
-    lbugPath: path.join(storagePath, 'lbug'),
-    metaPath: path.join(storagePath, 'meta.json'),
-  };
+  return { storagePath, metaPath: path.join(storagePath, 'meta.json') };
 };
 
-/**
- * Check whether a KuzuDB index exists in the given storage path.
- * Non-destructive — safe to call from status commands.
- */
-export const hasKuzuIndex = async (storagePath: string): Promise<boolean> => {
-  try {
-    await fs.stat(path.join(storagePath, 'kuzu'));
-    return true;
-  } catch {
-    return false;
-  }
+export const loadMeta = async (_storagePath: string): Promise<RepoMeta | null> => {
+  await ensureFalkor();
+  const repoId = path.basename(path.dirname(_storagePath));
+  const { loadRepoMeta } = await getFalkor();
+  const data = await loadRepoMeta(repoId);
+  return data ? toRepoMeta(data) : null;
 };
 
-/**
- * Clean up stale KuzuDB files after migration to LadybugDB.
- *
- * Returns:
- *   found        — true if .gitnexus/kuzu existed and was deleted
- *   needsReindex — true if kuzu existed but lbug does not (re-analyze required)
- *
- * Callers own the user-facing messaging; this function only deletes files.
- */
-export const cleanupOldKuzuFiles = async (
-  storagePath: string,
-): Promise<{ found: boolean; needsReindex: boolean }> => {
-  const oldPath = path.join(storagePath, 'kuzu');
-  const newPath = path.join(storagePath, 'lbug');
-  try {
-    await fs.stat(oldPath);
-    // Old kuzu file/dir exists — determine if lbug is already present
-    let needsReindex = false;
-    try {
-      await fs.stat(newPath);
-    } catch {
-      needsReindex = true;
-    }
-    // Delete kuzu database file and its sidecars (.wal, .lock)
-    for (const suffix of ['', '.wal', '.lock']) {
-      try {
-        await fs.unlink(oldPath + suffix);
-      } catch {}
-    }
-    // Also handle the case where kuzu was stored as a directory
-    try {
-      await fs.rm(oldPath, { recursive: true, force: true });
-    } catch {}
-    return { found: true, needsReindex };
-  } catch {
-    // Old path doesn't exist — nothing to do
-    return { found: false, needsReindex: false };
-  }
+export const loadMetaByRepoId = async (repoId: string): Promise<RepoMeta | null> => {
+  await ensureFalkor();
+  const { loadRepoMeta } = await getFalkor();
+  const data = await loadRepoMeta(repoId);
+  return data ? toRepoMeta(data) : null;
 };
 
-/**
- * Load metadata from an indexed repo
- */
-export const loadMeta = async (storagePath: string): Promise<RepoMeta | null> => {
-  try {
-    const metaPath = path.join(storagePath, 'meta.json');
-    const raw = await fs.readFile(metaPath, 'utf-8');
-    return JSON.parse(raw) as RepoMeta;
-  } catch {
-    return null;
-  }
+export const saveMeta = async (_storagePath: string, meta: RepoMeta): Promise<void> => {
+  await ensureFalkor();
+  const repoId = path.basename(path.dirname(_storagePath));
+  const { saveRepoMeta } = await getFalkor();
+  await saveRepoMeta(repoId, toMetaData(meta));
 };
 
-/**
- * Save metadata to storage
- */
-export const saveMeta = async (storagePath: string, meta: RepoMeta): Promise<void> => {
-  await fs.mkdir(storagePath, { recursive: true });
-  const metaPath = path.join(storagePath, 'meta.json');
-  await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), 'utf-8');
+export const saveMetaByRepoId = async (repoId: string, meta: RepoMeta): Promise<void> => {
+  await ensureFalkor();
+  const { saveRepoMeta } = await getFalkor();
+  await saveRepoMeta(repoId, toMetaData(meta));
 };
 
-/**
- * Check if a path has a GitNexus index
- */
 export const hasIndex = async (repoPath: string): Promise<boolean> => {
-  const { metaPath } = getStoragePaths(repoPath);
-  try {
-    await fs.access(metaPath);
-    return true;
-  } catch {
-    return false;
-  }
+  await ensureFalkor();
+  const repoId = repoIdFromPath(repoPath);
+  const { loadRepoMeta } = await getFalkor();
+  const data = await loadRepoMeta(repoId);
+  return data !== null;
 };
 
-/**
- * Load an indexed repo from a path
- */
 export const loadRepo = async (repoPath: string): Promise<IndexedRepo | null> => {
-  const paths = getStoragePaths(repoPath);
-  const meta = await loadMeta(paths.storagePath);
-  if (!meta) return null;
-
+  await ensureFalkor();
+  const repoId = repoIdFromPath(repoPath);
+  const { loadRepoMeta } = await getFalkor();
+  const data = await loadRepoMeta(repoId);
+  if (!data) return null;
+  const storagePath = getStoragePath(repoPath);
   return {
     repoPath: path.resolve(repoPath),
-    ...paths,
-    meta,
+    storagePath,
+    metaPath: path.join(storagePath, 'meta.json'),
+    meta: toRepoMeta(data),
   };
 };
 
-/**
- * Find .gitnexus by walking up from a starting path
- */
 export const findRepo = async (startPath: string): Promise<IndexedRepo | null> => {
+  await ensureFalkor();
   let current = path.resolve(startPath);
   const root = path.parse(current).root;
+  const { listRepoMetas } = await getFalkor();
+  const metas = await listRepoMetas();
+  const byPath = new Map(metas.map((m) => [path.resolve(m.meta.repoPath), m]));
 
   while (current !== root) {
-    const repo = await loadRepo(current);
-    if (repo) return repo;
+    const match = byPath.get(current);
+    if (match) {
+      return {
+        repoPath: current,
+        storagePath: getStoragePath(current),
+        metaPath: path.join(getStoragePath(current), 'meta.json'),
+        meta: toRepoMeta(match.meta),
+      };
+    }
     current = path.dirname(current);
   }
-
   return null;
 };
 
-/**
- * Add .gitnexus to .gitignore if not already present
- */
-export const addToGitignore = async (repoPath: string): Promise<void> => {
-  const gitignorePath = path.join(repoPath, '.gitignore');
+// no-op: FalkorDB fork doesn't write .gitnexus/ into repos
+export const addToGitignore = async (_repoPath: string): Promise<void> => {};
 
-  try {
-    const content = await fs.readFile(gitignorePath, 'utf-8');
-    if (content.includes(GITNEXUS_DIR)) return;
+export const getGlobalDir = (): string => path.join(os.homedir(), '.gitnexus');
+export const getGlobalRegistryPath = (): string => path.join(getGlobalDir(), 'registry.json');
 
-    const newContent = content.endsWith('\n')
-      ? `${content}${GITNEXUS_DIR}\n`
-      : `${content}\n${GITNEXUS_DIR}\n`;
-    await fs.writeFile(gitignorePath, newContent, 'utf-8');
-  } catch {
-    // .gitignore doesn't exist, create it
-    await fs.writeFile(gitignorePath, `${GITNEXUS_DIR}\n`, 'utf-8');
-  }
-};
-
-// ─── Global Registry (~/.gitnexus/registry.json) ───────────────────────
-
-/**
- * Get the path to the global GitNexus directory
- */
-export const getGlobalDir = (): string => {
-  return path.join(os.homedir(), '.gitnexus');
-};
-
-/**
- * Get the path to the global registry file
- */
-export const getGlobalRegistryPath = (): string => {
-  return path.join(getGlobalDir(), 'registry.json');
-};
-
-/**
- * Read the global registry. Returns empty array if not found.
- */
 export const readRegistry = async (): Promise<RegistryEntry[]> => {
-  try {
-    const raw = await fs.readFile(getGlobalRegistryPath(), 'utf-8');
-    const data = JSON.parse(raw);
-    return Array.isArray(data) ? data : [];
-  } catch {
-    return [];
-  }
+  return listRegisteredRepos();
 };
 
-/**
- * Write the global registry to disk
- */
-const writeRegistry = async (entries: RegistryEntry[]): Promise<void> => {
-  const dir = getGlobalDir();
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(getGlobalRegistryPath(), JSON.stringify(entries, null, 2), 'utf-8');
-};
-
-/**
- * Register (add or update) a repo in the global registry.
- * Called after `gitnexus analyze` completes.
- */
 export const registerRepo = async (repoPath: string, meta: RepoMeta): Promise<void> => {
-  const resolved = path.resolve(repoPath);
-  const name = path.basename(resolved);
-  const { storagePath } = getStoragePaths(resolved);
-
-  const entries = await readRegistry();
-  const existing = entries.findIndex((e) => {
-    const a = path.resolve(e.path);
-    const b = resolved;
-    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-  });
-
-  const entry: RegistryEntry = {
-    name,
-    path: resolved,
-    storagePath,
-    indexedAt: meta.indexedAt,
-    lastCommit: meta.lastCommit,
-    stats: meta.stats,
-  };
-
-  if (existing >= 0) {
-    entries[existing] = entry;
-  } else {
-    entries.push(entry);
-  }
-
-  await writeRegistry(entries);
+  await ensureFalkor();
+  const repoId = repoIdFromPath(repoPath);
+  const { saveRepoMeta } = await getFalkor();
+  await saveRepoMeta(repoId, toMetaData(meta));
 };
 
-/**
- * Remove a repo from the global registry.
- * Called after `gitnexus clean`.
- */
 export const unregisterRepo = async (repoPath: string): Promise<void> => {
-  const resolved = path.resolve(repoPath);
-  const entries = await readRegistry();
-  const filtered = entries.filter((e) => path.resolve(e.path) !== resolved);
-  await writeRegistry(filtered);
+  await ensureFalkor();
+  const repoId = repoIdFromPath(repoPath);
+  const { deleteRepoGraph } = await getFalkor();
+  await deleteRepoGraph(repoId);
 };
 
-/**
- * List all registered repos from the global registry.
- * Optionally validates that each entry's .gitnexus/ still exists.
- */
-export const listRegisteredRepos = async (opts?: {
+export const listRegisteredRepos = async (_opts?: {
   validate?: boolean;
 }): Promise<RegistryEntry[]> => {
-  const entries = await readRegistry();
-  if (!opts?.validate) return entries;
-
-  // Validate each entry still has a .gitnexus/ directory
-  const valid: RegistryEntry[] = [];
-  for (const entry of entries) {
-    try {
-      await fs.access(path.join(entry.storagePath, 'meta.json'));
-      valid.push(entry);
-    } catch {
-      // Index no longer exists — skip
-    }
-  }
-
-  // If we pruned any entries, save the cleaned registry
-  if (valid.length !== entries.length) {
-    await writeRegistry(valid);
-  }
-
-  return valid;
+  await ensureFalkor();
+  const { listRepoMetas } = await getFalkor();
+  const metas = await listRepoMetas();
+  return metas.map(({ repoId, meta }) => ({
+    name: repoId,
+    path: meta.repoPath,
+    storagePath: getStoragePath(meta.repoPath),
+    indexedAt: meta.indexedAt,
+    lastCommit: meta.lastCommit,
+    stats: {
+      files: meta.files,
+      nodes: meta.nodes,
+      edges: meta.edges,
+      communities: meta.communities,
+      processes: meta.processes,
+      embeddings: meta.embeddings,
+    },
+  }));
 };
-
-// ─── Global CLI Config (~/.gitnexus/config.json) ─────────────────────────
 
 export interface CLIConfig {
   apiKey?: string;
@@ -326,22 +204,12 @@ export interface CLIConfig {
   baseUrl?: string;
   provider?: 'openai' | 'openrouter' | 'azure' | 'custom' | 'cursor';
   cursorModel?: string;
-  /** Azure api-version query param (e.g. '2024-10-21'). Only used when provider is 'azure'. */
   apiVersion?: string;
-  /** Set true when the deployment is a reasoning model (o1, o3, o4-mini). Auto-detected for OpenAI; must be set for Azure deployments. */
   isReasoningModel?: boolean;
 }
 
-/**
- * Get the path to the global CLI config file
- */
-export const getGlobalConfigPath = (): string => {
-  return path.join(getGlobalDir(), 'config.json');
-};
+export const getGlobalConfigPath = (): string => path.join(getGlobalDir(), 'config.json');
 
-/**
- * Load CLI config from ~/.gitnexus/config.json
- */
 export const loadCLIConfig = async (): Promise<CLIConfig> => {
   try {
     const raw = await fs.readFile(getGlobalConfigPath(), 'utf-8');
@@ -351,20 +219,14 @@ export const loadCLIConfig = async (): Promise<CLIConfig> => {
   }
 };
 
-/**
- * Save CLI config to ~/.gitnexus/config.json
- */
 export const saveCLIConfig = async (config: CLIConfig): Promise<void> => {
   const dir = getGlobalDir();
   await fs.mkdir(dir, { recursive: true });
   const configPath = getGlobalConfigPath();
   await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
-  // Restrict file permissions on Unix (config may contain API keys)
   if (process.platform !== 'win32') {
     try {
       await fs.chmod(configPath, 0o600);
-    } catch {
-      /* best-effort */
-    }
+    } catch {}
   }
 };

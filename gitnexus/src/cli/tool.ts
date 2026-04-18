@@ -10,7 +10,7 @@
  *   gitnexus impact --target "AuthService" --direction upstream
  *   gitnexus cypher "MATCH (n:Function) RETURN n.name LIMIT 10"
  *
- * Note: Output goes to stdout via fs.writeSync(fd 1), bypassing LadybugDB's
+ * Note: Output goes to stdout via fs.writeSync(fd 1), bypassing FalkorDB's
  * native module which captures the Node.js process.stdout stream during init.
  * See the output() function for details (#324).
  */
@@ -34,7 +34,7 @@ async function getBackend(): Promise<LocalBackend> {
 /**
  * Write tool output to stdout using low-level fd write.
  *
- * LadybugDB's native module captures Node.js process.stdout during init,
+ * FalkorDB's native module captures Node.js process.stdout during init,
  * but the underlying OS file descriptor 1 (stdout) remains intact.
  * By using fs.writeSync(1, ...) we bypass the Node.js stream layer
  * and write directly to the real stdout fd (#324).
@@ -81,6 +81,7 @@ export async function queryCommand(
     repo: options?.repo,
   });
   output(result);
+  await backend.dispose();
 }
 
 export async function contextCommand(
@@ -106,6 +107,7 @@ export async function contextCommand(
     repo: options?.repo,
   });
   output(result);
+  await backend.dispose();
 }
 
 export async function impactCommand(
@@ -132,6 +134,7 @@ export async function impactCommand(
       repo: options?.repo,
     });
     output(result);
+    await backend.dispose();
   } catch (err: unknown) {
     // Belt-and-suspenders: catch infrastructure failures (getBackend, callTool transport)
     // The backend's impact() already returns structured errors for graph query failures
@@ -163,4 +166,5 @@ export async function cypherCommand(
     repo: options?.repo,
   });
   output(result);
+  await backend.dispose();
 }

@@ -12,7 +12,7 @@
  */
 
 import { runFullAnalysis, type AnalyzeOptions, type AnalyzeResult } from '../core/run-analyze.js';
-import { closeLbug } from '../core/lbug/lbug-adapter.js';
+import { closeFalkor } from '../core/falkor/falkor-adapter.js';
 
 interface StartMessage {
   type: 'start';
@@ -58,7 +58,7 @@ process.on('unhandledRejection', (reason: any) => {
 process.on('SIGTERM', async () => {
   send({ type: 'error', message: 'Analysis cancelled (worker received SIGTERM)' });
   try {
-    await closeLbug();
+    await closeFalkor();
   } catch {}
   process.exit(0);
 });
@@ -84,7 +84,5 @@ process.on('message', async (msg: StartMessage) => {
     send({ type: 'error', message: err?.message || 'Analysis failed' });
   }
 
-  // LadybugDB's native module prevents clean exit — force it
-  // (same reason the CLI uses process.exit(0))
   setTimeout(() => process.exit(0), 500);
 });

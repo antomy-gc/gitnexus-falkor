@@ -16,14 +16,13 @@ import { createRequire } from 'node:module';
 import { loadMeta, listRegisteredRepos, getStoragePath } from '../storage/repo-manager.js';
 import {
   executeQuery,
-  executePrepared,
-  executeWithReusedStatement,
-  closeLbug,
-  withLbugDb,
-} from '../core/lbug/lbug-adapter.js';
-import { isWriteQuery } from '../core/lbug/pool-adapter.js';
+  executeParameterized as executePrepared,
+  closeFalkor,
+  isWriteQuery,
+  initFalkor,
+} from '../core/falkor/falkor-adapter.js';
 import { NODE_TABLES, type GraphNode, type GraphRelationship } from 'gitnexus-shared';
-import { searchFTSFromLbug } from '../core/search/bm25-index.js';
+import { searchFTSFromFalkor } from '../core/search/bm25-index.js';
 import { hybridSearch } from '../core/search/hybrid-search.js';
 // Embedding imports are lazy (dynamic import) to avoid loading onnxruntime-node
 // at server startup — crashes on unsupported Node ABI versions (#89)
@@ -106,6 +105,7 @@ export const isAllowedOrigin = (origin: string | undefined): boolean => {
 };
 
 const buildGraph = async (
+  repoId: string,
   includeContent = false,
 ): Promise<{ nodes: GraphNode[]; relationships: GraphRelationship[] }> => {
   const nodes: GraphNode[] = [];
@@ -128,7 +128,7 @@ const buildGraph = async (
           : `MATCH (n:${table}) RETURN n.id AS id, n.name AS name, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine`;
       }
 
-      const rows = await executeQuery(query);
+      const rows = await executeQuery(repoId, query);
       for (const row of rows) {
         nodes.push({
           id: row.id ?? row[0],
@@ -157,6 +157,7 @@ const buildGraph = async (
 
   const relationships: GraphRelationship[] = [];
   const relRows = await executeQuery(
+    repoId,
     `MATCH (a)-[r:CodeRelation]->(b) RETURN a.id AS sourceId, b.id AS targetId, r.type AS type, r.confidence AS confidence, r.reason AS reason, r.step AS step`,
   );
   for (const row of relRows) {
@@ -295,7 +296,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   const jobManager = new JobManager();
 
   // Shared repo lock — prevents concurrent analyze + embed on the same repo path,
-  // which would corrupt LadybugDB (analyze calls closeLbug + initLbug while embed has queries in flight).
+  // which would prevent safe concurrent analyze + embed on same repo.
   const activeRepoPaths = new Set<string>();
 
   const acquireRepoLock = (repoPath: string): string | null => {
@@ -418,9 +419,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       }
 
       try {
-        // Close any open LadybugDB handle before deleting files
         try {
-          await closeLbug();
+          await closeFalkor();
         } catch {}
 
         // 1. Delete the .gitnexus index/storage directory
@@ -462,9 +462,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
-      const lbugPath = path.join(entry.storagePath, 'lbug');
+      await initFalkor();
       const includeContent = req.query.includeContent === 'true';
-      const graph = await withLbugDb(lbugPath, async () => buildGraph(includeContent));
+      const graph = await buildGraph(entry.name, includeContent);
       res.json(graph);
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to build graph' });
@@ -490,8 +490,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
-      const lbugPath = path.join(entry.storagePath, 'lbug');
-      const result = await withLbugDb(lbugPath, () => executeQuery(cypher));
+      await initFalkor();
+      const result = await executeQuery(entry.name, cypher);
       res.json({ result });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Query failed' });
@@ -512,7 +512,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
-      const lbugPath = path.join(entry.storagePath, 'lbug');
+      const repoId = entry.name;
+      await initFalkor();
       const parsedLimit = Number(req.body.limit ?? 10);
       const limit = Number.isFinite(parsedLimit)
         ? Math.max(1, Math.min(100, Math.trunc(parsedLimit)))
@@ -520,64 +521,69 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       const mode: string = req.body.mode ?? 'hybrid';
       const enrich: boolean = req.body.enrich !== false; // default true
 
-      const results = await withLbugDb(lbugPath, async () => {
-        let searchResults: any[];
+      let searchResults: any[];
 
-        if (mode === 'semantic') {
-          const { isEmbedderReady } = await import('../core/embeddings/embedder.js');
-          if (!isEmbedderReady()) {
-            return [] as any[];
-          }
+      if (mode === 'semantic') {
+        const { isEmbedderReady } = await import('../core/embeddings/embedder.js');
+        if (!isEmbedderReady()) {
+          return [] as any[];
+        }
+        const { semanticSearch: semSearch } =
+          await import('../core/embeddings/embedding-pipeline.js');
+        searchResults = await semSearch((cy) => executeQuery(repoId, cy), query, limit);
+        // Normalize semantic results to HybridSearchResult shape
+        searchResults = searchResults.map((r: any, i: number) => ({
+          ...r,
+          score: r.score ?? 1 - (r.distance ?? 0),
+          rank: i + 1,
+          sources: ['semantic'],
+        }));
+      } else if (mode === 'bm25') {
+        searchResults = await searchFTSFromFalkor(repoId, query, limit);
+        searchResults = searchResults.map((r: any, i: number) => ({
+          ...r,
+          rank: i + 1,
+          sources: ['bm25'],
+        }));
+      } else {
+        // hybrid (default)
+        const { isEmbedderReady } = await import('../core/embeddings/embedder.js');
+        if (isEmbedderReady()) {
           const { semanticSearch: semSearch } =
             await import('../core/embeddings/embedding-pipeline.js');
-          searchResults = await semSearch(executeQuery, query, limit);
-          // Normalize semantic results to HybridSearchResult shape
-          searchResults = searchResults.map((r: any, i: number) => ({
-            ...r,
-            score: r.score ?? 1 - (r.distance ?? 0),
-            rank: i + 1,
-            sources: ['semantic'],
-          }));
-        } else if (mode === 'bm25') {
-          searchResults = await searchFTSFromLbug(query, limit);
-          searchResults = searchResults.map((r: any, i: number) => ({
-            ...r,
-            rank: i + 1,
-            sources: ['bm25'],
-          }));
+          searchResults = await hybridSearch(
+            query,
+            limit,
+            (cy) => executeQuery(repoId, cy),
+            semSearch,
+            repoId,
+          );
         } else {
-          // hybrid (default)
-          const { isEmbedderReady } = await import('../core/embeddings/embedder.js');
-          if (isEmbedderReady()) {
-            const { semanticSearch: semSearch } =
-              await import('../core/embeddings/embedding-pipeline.js');
-            searchResults = await hybridSearch(query, limit, executeQuery, semSearch);
-          } else {
-            searchResults = await searchFTSFromLbug(query, limit);
-          }
+          searchResults = await searchFTSFromFalkor(repoId, query, limit);
         }
+      }
 
-        if (!enrich) return searchResults;
+      const results = !enrich
+        ? searchResults
+        : await (async () => {
+            const validLabel = (label: string): boolean =>
+              (NODE_TABLES as readonly string[]).includes(label);
 
-        // Server-side enrichment: add connections, cluster, processes per result
-        // Uses parameterized queries to prevent Cypher injection via nodeId
-        const validLabel = (label: string): boolean =>
-          (NODE_TABLES as readonly string[]).includes(label);
+            const enriched = await Promise.all(
+              searchResults.slice(0, limit).map(async (r: any) => {
+                const nodeId: string = r.nodeId || r.id || '';
+                const nodeLabel = nodeId.split(':')[0];
+                const enrichment: { connections?: any; cluster?: string; processes?: any[] } = {};
 
-        const enriched = await Promise.all(
-          searchResults.slice(0, limit).map(async (r: any) => {
-            const nodeId: string = r.nodeId || r.id || '';
-            const nodeLabel = nodeId.split(':')[0];
-            const enrichment: { connections?: any; cluster?: string; processes?: any[] } = {};
+                if (!nodeId || !validLabel(nodeLabel)) return { ...r, ...enrichment };
 
-            if (!nodeId || !validLabel(nodeLabel)) return { ...r, ...enrichment };
-
-            // Run connections, cluster, and process queries in parallel
-            // Label is validated against NODE_TABLES (compile-time safe identifiers);
-            // nodeId uses $nid parameter binding to prevent injection
-            const [connRes, clusterRes, procRes] = await Promise.all([
-              executePrepared(
-                `
+                // Run connections, cluster, and process queries in parallel
+                // Label is validated against NODE_TABLES (compile-time safe identifiers);
+                // nodeId uses $nid parameter binding to prevent injection
+                const [connRes, clusterRes, procRes] = await Promise.all([
+                  executePrepared(
+                    repoId,
+                    `
               MATCH (n:${nodeLabel} {id: $nid})
               OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
               OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
@@ -586,61 +592,63 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 collect(DISTINCT {name: src.name, type: r2.type, confidence: r2.confidence}) AS incoming
               LIMIT 1
             `,
-                { nid: nodeId },
-              ).catch(() => []),
-              executePrepared(
-                `
+                    { nid: nodeId },
+                  ).catch(() => []),
+                  executePrepared(
+                    repoId,
+                    `
               MATCH (n:${nodeLabel} {id: $nid})
               MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
               RETURN c.label AS label, c.description AS description
               LIMIT 1
             `,
-                { nid: nodeId },
-              ).catch(() => []),
-              executePrepared(
-                `
+                    { nid: nodeId },
+                  ).catch(() => []),
+                  executePrepared(
+                    repoId,
+                    `
               MATCH (n:${nodeLabel} {id: $nid})
               MATCH (n)-[rel:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
               RETURN p.id AS id, p.label AS label, rel.step AS step, p.stepCount AS stepCount
               ORDER BY rel.step
             `,
-                { nid: nodeId },
-              ).catch(() => []),
-            ]);
+                    { nid: nodeId },
+                  ).catch(() => []),
+                ]);
 
-            if (connRes.length > 0) {
-              const row = connRes[0];
-              const outgoing = (Array.isArray(row) ? row[0] : row.outgoing || [])
-                .filter((c: any) => c?.name)
-                .slice(0, 5);
-              const incoming = (Array.isArray(row) ? row[1] : row.incoming || [])
-                .filter((c: any) => c?.name)
-                .slice(0, 5);
-              enrichment.connections = { outgoing, incoming };
-            }
+                if (connRes.length > 0) {
+                  const row = connRes[0];
+                  const outgoing = (Array.isArray(row) ? row[0] : row.outgoing || [])
+                    .filter((c: any) => c?.name)
+                    .slice(0, 5);
+                  const incoming = (Array.isArray(row) ? row[1] : row.incoming || [])
+                    .filter((c: any) => c?.name)
+                    .slice(0, 5);
+                  enrichment.connections = { outgoing, incoming };
+                }
 
-            if (clusterRes.length > 0) {
-              const row = clusterRes[0];
-              enrichment.cluster = Array.isArray(row) ? row[0] : row.label;
-            }
+                if (clusterRes.length > 0) {
+                  const row = clusterRes[0];
+                  enrichment.cluster = Array.isArray(row) ? row[0] : row.label;
+                }
 
-            if (procRes.length > 0) {
-              enrichment.processes = procRes
-                .map((row: any) => ({
-                  id: Array.isArray(row) ? row[0] : row.id,
-                  label: Array.isArray(row) ? row[1] : row.label,
-                  step: Array.isArray(row) ? row[2] : row.step,
-                  stepCount: Array.isArray(row) ? row[3] : row.stepCount,
-                }))
-                .filter((p: any) => p.id && p.label);
-            }
+                if (procRes.length > 0) {
+                  enrichment.processes = procRes
+                    .map((row: any) => ({
+                      id: Array.isArray(row) ? row[0] : row.id,
+                      label: Array.isArray(row) ? row[1] : row.label,
+                      step: Array.isArray(row) ? row[2] : row.step,
+                      stepCount: Array.isArray(row) ? row[3] : row.stepCount,
+                    }))
+                    .filter((p: any) => p.id && p.label);
+                }
 
-            return { ...r, ...enrichment };
-          }),
-        );
+                return { ...r, ...enrichment };
+              }),
+            );
 
-        return enriched;
-      });
+            return enriched;
+          })();
       res.json({ results });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Search failed' });
@@ -739,10 +747,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       const results: { filePath: string; line: number; text: string }[] = [];
       const repoRoot = path.resolve(entry.path);
 
-      // Get file paths from the graph (lightweight — no content loaded)
-      const lbugPath = path.join(entry.storagePath, 'lbug');
-      const fileRows = await withLbugDb(lbugPath, () =>
-        executeQuery(`MATCH (n:File) WHERE n.content IS NOT NULL RETURN n.filePath AS filePath`),
+      await initFalkor();
+      const fileRows = await executeQuery(
+        entry.name,
+        'MATCH (n:File) WHERE n.content IS NOT NULL RETURN n.filePath AS filePath',
       );
 
       // Search files on disk one at a time (constant memory)
@@ -1146,11 +1154,19 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       // Run embedding pipeline asynchronously
       (async () => {
         try {
-          const lbugPath = path.join(entry.storagePath, 'lbug');
-          await withLbugDb(lbugPath, async () => {
-            const { runEmbeddingPipeline } =
-              await import('../core/embeddings/embedding-pipeline.js');
-            await runEmbeddingPipeline(executeQuery, executeWithReusedStatement, (p) => {
+          await initFalkor();
+          const embedRepoId = entry.name;
+          const { runEmbeddingPipeline } = await import('../core/embeddings/embedding-pipeline.js');
+          const { batchInsertEmbeddings } = await import('../core/falkor/falkor-adapter.js');
+          const boundBatchInsert = (_cy: string, pl: Array<Record<string, any>>) =>
+            batchInsertEmbeddings(
+              embedRepoId,
+              pl.map((p) => ({ nodeId: String(p.nodeId), embedding: p.embedding as number[] })),
+            );
+          await runEmbeddingPipeline(
+            (cy) => executeQuery(embedRepoId, cy),
+            boundBatchInsert,
+            (p) => {
               embedJobManager.updateJob(job.id, {
                 progress: {
                   phase:
@@ -1168,8 +1184,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                             : `${p.phase} (${p.percent}%)`,
                 },
               });
-            });
-          });
+            },
+          );
 
           clearTimeout(embedTimeout);
           releaseRepoLock(repoLockPath);
@@ -1253,14 +1269,14 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     });
     server.on('error', (err) => reject(err));
 
-    // Graceful shutdown — close Express + LadybugDB cleanly
+    // Graceful shutdown
     const shutdown = async () => {
       console.log('\nShutting down...');
       server.close();
       jobManager.dispose();
       embedJobManager.dispose();
       await cleanupMcp();
-      await closeLbug();
+      await closeFalkor();
       await backend.disconnect();
       process.exit(0);
     };

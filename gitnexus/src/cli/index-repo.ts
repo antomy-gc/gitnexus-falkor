@@ -11,12 +11,7 @@
 
 import path from 'path';
 import fs from 'fs/promises';
-import {
-  getStoragePaths,
-  loadMeta,
-  addToGitignore,
-  registerRepo,
-} from '../storage/repo-manager.js';
+import { getStoragePath, loadMeta, addToGitignore, registerRepo } from '../storage/repo-manager.js';
 import { getGitRoot, isGitRepo } from '../storage/git.js';
 
 export interface IndexOptions {
@@ -64,24 +59,13 @@ export const indexCommand = async (inputPathParts?: string[], options?: IndexOpt
     return;
   }
 
-  const { storagePath, lbugPath } = getStoragePaths(repoPath);
+  const storagePath = getStoragePath(repoPath);
 
-  // ── Verify .gitnexus/ exists ──────────────────────────────────────
   try {
     await fs.access(storagePath);
   } catch {
     console.log(`  No .gitnexus/ folder found at: ${storagePath}`);
     console.log('  Run `gitnexus analyze` to build the index first.\n');
-    process.exitCode = 1;
-    return;
-  }
-
-  // ── Verify lbug database exists ───────────────────────────────────
-  try {
-    await fs.access(lbugPath);
-  } catch {
-    console.log(`  .gitnexus/ folder exists but contains no LadybugDB index.`);
-    console.log('  Run `gitnexus analyze` to build the index.\n');
     process.exitCode = 1;
     return;
   }

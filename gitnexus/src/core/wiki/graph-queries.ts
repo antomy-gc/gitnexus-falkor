@@ -2,19 +2,14 @@
  * Graph Queries for Wiki Generation
  *
  * Encapsulated Cypher queries against the GitNexus knowledge graph.
- * Uses the MCP-style pooled lbug-adapter for connection management.
+ * Uses the MCP-style pooled falkor-adapter for connection management.
  */
 
-import { initLbug, executeQuery, closeLbug, touchRepo } from '../lbug/pool-adapter.js';
+import { initFalkor, executeQuery, closeFalkor } from '../falkor/falkor-adapter.js';
 
-const REPO_ID = '__wiki__';
+let wikiRepoId = '__wiki__';
 
-/**
- * Touch the wiki DB connection to prevent idle timeout during long LLM calls.
- */
-export function touchWikiDb(): void {
-  touchRepo(REPO_ID);
-}
+export function touchWikiDb(): void {}
 
 export interface FileWithExports {
   filePath: string;
@@ -41,18 +36,13 @@ export interface ProcessInfo {
   }>;
 }
 
-/**
- * Initialize the LadybugDB connection for wiki generation.
- */
-export async function initWikiDb(lbugPath: string): Promise<void> {
-  await initLbug(REPO_ID, lbugPath);
+export async function initWikiDb(repoId: string): Promise<void> {
+  wikiRepoId = repoId;
+  await initFalkor();
 }
 
-/**
- * Close the LadybugDB connection.
- */
 export async function closeWikiDb(): Promise<void> {
-  await closeLbug(REPO_ID);
+  await closeFalkor();
 }
 
 /**
@@ -60,7 +50,7 @@ export async function closeWikiDb(): Promise<void> {
  */
 export async function getFilesWithExports(): Promise<FileWithExports[]> {
   const rows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (f:File)-[:CodeRelation {type: 'DEFINES'}]->(n)
     WHERE n.isExported = true
@@ -91,7 +81,7 @@ export async function getFilesWithExports(): Promise<FileWithExports[]> {
  */
 export async function getAllFiles(): Promise<string[]> {
   const rows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (f:File)
     RETURN f.filePath AS filePath
@@ -106,7 +96,7 @@ export async function getAllFiles(): Promise<string[]> {
  */
 export async function getInterFileCallEdges(): Promise<CallEdge[]> {
   const rows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (a)-[:CodeRelation {type: 'CALLS'}]->(b)
     WHERE a.filePath <> b.filePath
@@ -131,7 +121,7 @@ export async function getIntraModuleCallEdges(filePaths: string[]): Promise<Call
 
   const fileList = filePaths.map((f) => `'${f.replace(/'/g, "''")}'`).join(', ');
   const rows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (a)-[:CodeRelation {type: 'CALLS'}]->(b)
     WHERE a.filePath IN [${fileList}] AND b.filePath IN [${fileList}]
@@ -160,7 +150,7 @@ export async function getInterModuleCallEdges(filePaths: string[]): Promise<{
   const fileList = filePaths.map((f) => `'${f.replace(/'/g, "''")}'`).join(', ');
 
   const outRows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (a)-[:CodeRelation {type: 'CALLS'}]->(b)
     WHERE a.filePath IN [${fileList}] AND NOT b.filePath IN [${fileList}]
@@ -171,7 +161,7 @@ export async function getInterModuleCallEdges(filePaths: string[]): Promise<{
   );
 
   const inRows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (a)-[:CodeRelation {type: 'CALLS'}]->(b)
     WHERE NOT a.filePath IN [${fileList}] AND b.filePath IN [${fileList}]
@@ -208,7 +198,7 @@ export async function getProcessesForFiles(filePaths: string[], limit = 5): Prom
 
   // Find processes that have steps in the given files
   const procRows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
     WHERE s.filePath IN [${fileList}]
@@ -228,7 +218,7 @@ export async function getProcessesForFiles(filePaths: string[], limit = 5): Prom
 
     // Get the full step trace for this process
     const stepRows = await executeQuery(
-      REPO_ID,
+      wikiRepoId,
       `
       MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${procId.replace(/'/g, "''")}'})
       RETURN s.name AS name, s.filePath AS filePath, labels(s)[0] AS type, r.step AS step
@@ -258,7 +248,7 @@ export async function getProcessesForFiles(filePaths: string[], limit = 5): Prom
  */
 export async function getAllProcesses(limit = 20): Promise<ProcessInfo[]> {
   const procRows = await executeQuery(
-    REPO_ID,
+    wikiRepoId,
     `
     MATCH (p:Process)
     RETURN p.id AS id, p.heuristicLabel AS label,
@@ -276,7 +266,7 @@ export async function getAllProcesses(limit = 20): Promise<ProcessInfo[]> {
     const stepCount = row.stepCount || row[3] || 0;
 
     const stepRows = await executeQuery(
-      REPO_ID,
+      wikiRepoId,
       `
       MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${procId.replace(/'/g, "''")}'})
       RETURN s.name AS name, s.filePath AS filePath, labels(s)[0] AS type, r.step AS step

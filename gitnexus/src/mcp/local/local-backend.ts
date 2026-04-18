@@ -3,29 +3,22 @@
  *
  * Provides tool implementations using local .gitnexus/ indexes.
  * Supports multiple indexed repositories via a global registry.
- * LadybugDB connections are opened lazily per repo on first query.
+ * FalkorDB connections are opened lazily per repo on first query.
  */
 
 import fs from 'fs/promises';
 import path from 'path';
 import {
-  initLbug,
+  initFalkor,
   executeQuery,
   executeParameterized,
-  closeLbug,
-  isLbugReady,
+  closeFalkor,
+  isFalkorReady,
   isWriteQuery,
-} from '../../core/lbug/pool-adapter.js';
+  loadRepoMeta,
+} from '../../core/falkor/falkor-adapter.js';
 export { isWriteQuery };
-// Embedding imports are lazy (dynamic import) to avoid loading onnxruntime-node
-// at MCP server startup — crashes on unsupported Node ABI versions (#89)
-// git utilities available if needed
-// import { isGitRepo, getCurrentCommit, getGitRoot } from '../../storage/git.js';
-import {
-  listRegisteredRepos,
-  cleanupOldKuzuFiles,
-  type RegistryEntry,
-} from '../../storage/repo-manager.js';
+import { listRegisteredRepos, type RegistryEntry } from '../../storage/repo-manager.js';
 import { GroupService, type GroupToolPort } from '../../core/group/service.js';
 // AI context generation is CLI-only (gitnexus analyze)
 // import { generateAIContextFiles } from '../../cli/ai-context.js';
@@ -55,7 +48,7 @@ export function isTestFilePath(filePath: string): boolean {
   );
 }
 
-/** Valid LadybugDB node labels for safe Cypher query construction */
+/** Valid FalkorDB node labels for safe Cypher query construction */
 export const VALID_NODE_LABELS = new Set([
   'File',
   'Folder',
@@ -168,7 +161,6 @@ interface RepoHandle {
   name: string;
   repoPath: string;
   storagePath: string;
-  lbugPath: string;
   indexedAt: string;
   lastCommit: string;
   stats?: RegistryEntry['stats'];
@@ -198,9 +190,8 @@ export class LocalBackend {
     return this.groupToolSvc;
   }
 
-  /** Close all pooled LadybugDB connections (CLI one-shot; optional for long-lived MCP). */
   async dispose(): Promise<void> {
-    await closeLbug();
+    await closeFalkor();
   }
 
   // ─── Initialization ──────────────────────────────────────────────
@@ -217,7 +208,7 @@ export class LocalBackend {
   /**
    * Re-read the global registry and update the in-memory repo map.
    * New repos are added, existing repos are updated, removed repos are pruned.
-   * LadybugDB connections for removed repos are NOT closed (they idle-timeout naturally).
+   * FalkorDB connections for removed repos are NOT closed (they idle-timeout naturally).
    */
   private async refreshRepos(): Promise<void> {
     const entries = await listRegisteredRepos({ validate: true });
@@ -228,23 +219,12 @@ export class LocalBackend {
       freshIds.add(id);
 
       const storagePath = entry.storagePath;
-      const lbugPath = path.join(storagePath, 'lbug');
-
-      // Clean up any leftover KuzuDB files from before the LadybugDB migration.
-      // If kuzu exists but lbug doesn't, warn so the user knows to re-analyze.
-      const kuzu = await cleanupOldKuzuFiles(storagePath);
-      if (kuzu.found && kuzu.needsReindex) {
-        console.error(
-          `GitNexus: "${entry.name}" has a stale KuzuDB index. Run: gitnexus analyze ${entry.path}`,
-        );
-      }
 
       const handle: RepoHandle = {
         id,
         name: entry.name,
         repoPath: entry.path,
         storagePath,
-        lbugPath,
         indexedAt: entry.indexedAt,
         lastCommit: entry.lastCommit,
         stats: entry.stats,
@@ -252,7 +232,7 @@ export class LocalBackend {
 
       this.repos.set(id, handle);
 
-      // Build lightweight context (no LadybugDB needed)
+      // Build lightweight context (no FalkorDB needed)
       const s = entry.stats || {};
       this.contextCache.set(id, {
         projectName: entry.name,
@@ -359,7 +339,7 @@ export class LocalBackend {
     return null; // Multiple repos, no param — ambiguous
   }
 
-  // ─── Lazy LadybugDB Init ────────────────────────────────────────────
+  // ─── Lazy FalkorDB Init ────────────────────────────────────────────
 
   private async ensureInitialized(repoId: string): Promise<void> {
     // If a reinit is already in progress for this repo, wait for it
@@ -372,49 +352,36 @@ export class LocalBackend {
     // Check if the index was rebuilt since we opened the connection (#297).
     // Throttle staleness checks to at most once per 5 seconds per repo to
     // avoid an fs.readFile round-trip on every tool invocation.
-    if (this.initializedRepos.has(repoId) && isLbugReady(repoId)) {
+    if (this.initializedRepos.has(repoId) && isFalkorReady()) {
       const now = Date.now();
       const lastCheck = this.lastStalenessCheck.get(repoId) ?? 0;
-      if (now - lastCheck < 5000) return; // Checked recently — skip
-
+      if (now - lastCheck < 5000) return;
       this.lastStalenessCheck.set(repoId, now);
       try {
-        const metaPath = path.join(handle.storagePath, 'meta.json');
-        const metaRaw = await fs.readFile(metaPath, 'utf-8');
-        const meta = JSON.parse(metaRaw);
-        if (meta.indexedAt && meta.indexedAt !== handle.indexedAt) {
-          // Index was rebuilt — close stale connection and re-init.
-          // Wrap in reinitPromises to prevent TOCTOU race where concurrent
-          // callers both detect staleness and double-close the pool.
-          const reinit = (async () => {
-            try {
-              await closeLbug(repoId);
-              this.initializedRepos.delete(repoId);
-              handle.indexedAt = meta.indexedAt;
-              await initLbug(repoId, handle.lbugPath);
-              this.initializedRepos.add(repoId);
-            } finally {
-              this.reinitPromises.delete(repoId);
-            }
-          })();
-          this.reinitPromises.set(repoId, reinit);
-          return reinit;
-        } else {
-          return; // Pool is current
+        const meta = await loadRepoMeta(repoId);
+        if (meta?.indexedAt && meta.indexedAt !== handle.indexedAt) {
+          handle.indexedAt = meta.indexedAt;
         }
+        return;
       } catch {
-        return; // Can't read meta — assume pool is fine
+        return;
       }
     }
 
-    try {
-      await initLbug(repoId, handle.lbugPath);
-      this.initializedRepos.add(repoId);
-    } catch (err: any) {
-      // If lock error, mark as not initialized so next call retries
-      this.initializedRepos.delete(repoId);
-      throw err;
+    if (!isFalkorReady()) {
+      const reinit = (async () => {
+        try {
+          await initFalkor();
+          this.initializedRepos.add(repoId);
+        } finally {
+          this.reinitPromises.delete(repoId);
+        }
+      })();
+      this.reinitPromises.set(repoId, reinit);
+      return reinit;
     }
+
+    this.initializedRepos.add(repoId);
   }
 
   // ─── Public Getters ──────────────────────────────────────────────
@@ -751,17 +718,17 @@ export class LocalBackend {
   }
 
   /**
-   * BM25 keyword search helper - uses LadybugDB FTS for always-fresh results
+   * BM25 keyword search helper - uses FalkorDB FTS for always-fresh results
    */
   private async bm25Search(
     repo: RepoHandle,
     query: string,
     limit: number,
   ): Promise<{ results: any[]; ftsUsed: boolean }> {
-    const { searchFTSFromLbug } = await import('../../core/search/bm25-index.js');
+    const { searchFTSFromFalkor } = await import('../../core/search/bm25-index.js');
     let bm25Results;
     try {
-      bm25Results = await searchFTSFromLbug(query, limit, repo.id);
+      bm25Results = await searchFTSFromFalkor(repo.id, query, limit);
     } catch (err: any) {
       console.error('GitNexus: BM25/FTS search failed (FTS indexes may not exist) -', err.message);
       return { results: [], ftsUsed: false };
@@ -900,8 +867,8 @@ export class LocalBackend {
   private async cypher(repo: RepoHandle, params: { query: string }): Promise<any> {
     await this.ensureInitialized(repo.id);
 
-    if (!isLbugReady(repo.id)) {
-      return { error: 'LadybugDB not ready. Index may be corrupted.' };
+    if (!isFalkorReady()) {
+      return { error: 'FalkorDB not ready. Index may be corrupted.' };
     }
 
     // Block write operations (defense-in-depth — DB is already read-only)
@@ -958,7 +925,7 @@ export class LocalBackend {
   /**
    * Aggregate same-named clusters: group by heuristicLabel, sum symbols,
    * weighted-average cohesion, filter out tiny clusters (<5 symbols).
-   * Raw communities stay intact in LadybugDB for Cypher queries.
+   * Raw communities stay intact in FalkorDB for Cypher queries.
    */
   private aggregateClusters(clusters: any[]): any[] {
     const groups = new Map<
@@ -1140,12 +1107,12 @@ export class LocalBackend {
     // Constructor both named 'SessionTracker'), prefer the Class node so
     // context() returns the semantically meaningful result rather than
     // triggering ambiguous disambiguation (#480).
-    // labels(n)[0] returns empty string in LadybugDB, so we resolve the
+    // labels(n)[0] returns empty string in FalkorDB, so we resolve the
     // preferred node by re-querying with explicit label filters, scoped to
     // the candidate IDs already in symbols.
     //
     // Guard: only attempt Class-preference when at least one candidate has an
-    // empty/unknown type (LadybugDB limitation) or is a Constructor — meaning
+    // empty/unknown type (FalkorDB limitation) or is a Constructor — meaning
     // the ambiguity may be a Class/Constructor name collision rather than two
     // genuinely distinct symbols (e.g. two Functions in different files).
     //
@@ -1218,7 +1185,7 @@ export class LocalBackend {
     // Determine if this is a Class/Interface node. If resolvedLabel was set
     // during disambiguation (Step 2), use it directly — no extra round-trip.
     // Otherwise fall back to a single label check only when the type field is
-    // empty (LadybugDB labels(n)[0] limitation).
+    // empty (FalkorDB labels(n)[0] limitation).
     const symRawType = sym.type || sym[2] || '';
     let isClassLike = resolvedLabel === 'Class' || resolvedLabel === 'Interface';
     if (!isClassLike && symRawType === '') {
@@ -1946,7 +1913,7 @@ export class LocalBackend {
 
     // Resolve target by name, preferring Class/Interface over Constructor
     // (fix #480: Java class and constructor share the same name).
-    // labels(n)[0] returns empty string in LadybugDB, so we use explicit
+    // labels(n)[0] returns empty string in FalkorDB, so we use explicit
     // label-typed sub-queries in a single UNION ordered by priority to avoid
     // up to 6 serial round-trips for non-Class targets.
     let sym: any = null;
@@ -2220,7 +2187,7 @@ export class LocalBackend {
                 : 'unknown';
 
             // Normalize epType: labels(ep)[0] can return an empty string in
-            // some DBs (LadybugDB). Using nullish coalescing (??) preserves
+            // some DBs (FalkorDB). Using nullish coalescing (??) preserves
             // empty strings, which results in empty `type` values being
             // propagated. Treat empty-string labels as missing and fall back
             // to the next candidate or a sensible default.
@@ -2603,7 +2570,7 @@ export class LocalBackend {
     );
 
     // Strip wrapping quotes from DB array elements — CSV COPY stores ['key'] which
-    // LadybugDB may return as "'key'" rather than "key"
+    // FalkorDB may return as "'key'" rather than "key"
     const stripQuotes = (keys: string[] | null): string[] | null =>
       keys ? keys.map((k) => k.replace(/^['"]|['"]$/g, '')) : null;
 
@@ -3195,7 +3162,7 @@ export class LocalBackend {
   }
 
   async disconnect(): Promise<void> {
-    await closeLbug(); // close all connections
+    await closeFalkor();
     // Note: we intentionally do NOT call disposeEmbedder() here.
     // ONNX Runtime's native cleanup segfaults on macOS and some Linux configs,
     // and importing the embedder module on Node v24+ crashes if onnxruntime

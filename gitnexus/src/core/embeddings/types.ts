@@ -86,7 +86,7 @@ export interface SemanticSearchResult {
 }
 
 /**
- * Node data for embedding (minimal structure from LadybugDB query)
+ * Node data for embedding (minimal structure from FalkorDB query)
  */
 export interface EmbeddableNode {
   id: string;

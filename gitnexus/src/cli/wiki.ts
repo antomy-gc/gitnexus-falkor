@@ -10,12 +10,7 @@ import readline from 'readline';
 import { execSync, execFileSync } from 'child_process';
 import cliProgress from 'cli-progress';
 import { getGitRoot, isGitRepo } from '../storage/git.js';
-import {
-  getStoragePaths,
-  loadMeta,
-  loadCLIConfig,
-  saveCLIConfig,
-} from '../storage/repo-manager.js';
+import { getStoragePath, loadMeta, loadCLIConfig, saveCLIConfig } from '../storage/repo-manager.js';
 import { WikiGenerator, type WikiOptions } from '../core/wiki/generator.js';
 import { resolveLLMConfig, type LLMProvider } from '../core/wiki/llm-client.js';
 import { detectCursorCLI } from '../core/wiki/cursor-client.js';
@@ -114,7 +109,8 @@ export const wikiCommand = async (inputPath?: string, options?: WikiCommandOptio
   }
 
   // ── Check for existing index ────────────────────────────────────────
-  const { storagePath, lbugPath } = getStoragePaths(repoPath);
+  const storagePath = getStoragePath(repoPath);
+  const repoId = path.basename(path.resolve(repoPath));
   const meta = await loadMeta(storagePath);
 
   if (!meta) {
@@ -387,7 +383,7 @@ export const wikiCommand = async (inputPath?: string, options?: WikiCommandOptio
   const generator = new WikiGenerator(
     repoPath,
     storagePath,
-    lbugPath,
+    repoId,
     llmConfig,
     wikiOptions,
     (phase, percent, detail) => {
@@ -481,7 +477,7 @@ export const wikiCommand = async (inputPath?: string, options?: WikiCommandOptio
       const continueGenerator = new WikiGenerator(
         repoPath,
         storagePath,
-        lbugPath,
+        repoId,
         llmConfig,
         continueOptions,
         (phase, percent, detail) => {

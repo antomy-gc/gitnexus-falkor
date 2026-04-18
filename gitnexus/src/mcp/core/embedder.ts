@@ -11,7 +11,7 @@ import {
   getHttpDimensions,
   httpEmbedQuery,
 } from '../../core/embeddings/http-client.js';
-import { silenceStdout, restoreStdout, realStderrWrite } from '../../core/lbug/pool-adapter.js';
+const realStderrWrite = process.stderr.write.bind(process.stderr);
 
 // Model config
 const MODEL_ID = 'Snowflake/snowflake-arctic-embed-xs';
@@ -52,12 +52,8 @@ export const initEmbedder = async (): Promise<FeatureExtractionPipeline> => {
 
       for (const device of devicesToTry) {
         try {
-          // Silence stdout and stderr during model load — ONNX Runtime and transformers.js
-          // may write progress/init messages that corrupt MCP stdio protocol or produce
-          // noisy warnings (e.g. node assignment to execution providers).
-          // Use the centralized silenceStdout() to avoid conflicts with pool-adapter's
-          // own stdout patching (independent patching caused restore-order bugs).
-          silenceStdout();
+          const origStdoutWrite = process.stdout.write.bind(process.stdout);
+          process.stdout.write = (() => true) as any;
           process.stderr.write = (() => true) as any;
           try {
             embedderInstance = await (pipeline as any)('feature-extraction', MODEL_ID, {
@@ -65,7 +61,7 @@ export const initEmbedder = async (): Promise<FeatureExtractionPipeline> => {
               dtype: 'fp32',
             });
           } finally {
-            restoreStdout();
+            process.stdout.write = origStdoutWrite;
             process.stderr.write = realStderrWrite;
           }
           console.error(`GitNexus: Embedding model loaded (${device})`);

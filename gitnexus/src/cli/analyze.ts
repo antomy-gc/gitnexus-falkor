@@ -12,10 +12,11 @@ import path from 'path';
 import { execFileSync } from 'child_process';
 import v8 from 'v8';
 import cliProgress from 'cli-progress';
-import { closeLbug } from '../core/lbug/lbug-adapter.js';
-import { getStoragePaths, getGlobalRegistryPath } from '../storage/repo-manager.js';
+import { closeFalkor } from '../core/falkor/falkor-adapter.js';
+import { getStoragePath, getGlobalRegistryPath } from '../storage/repo-manager.js';
 import { getGitRoot, hasGitDir } from '../storage/git.js';
 import { runFullAnalysis } from '../core/run-analyze.js';
+import { loadConfig } from '../core/config.js';
 import fs from 'fs/promises';
 
 const HEAP_MB = 8192;
@@ -47,8 +48,8 @@ export interface AnalyzeOptions {
   verbose?: boolean;
   /** Skip AGENTS.md and CLAUDE.md gitnexus block updates. */
   skipAgentsMd?: boolean;
-  /** Index the folder even when no .git directory is present. */
   skipGit?: boolean;
+  config?: string;
 }
 
 export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOptions) => {
@@ -127,7 +128,7 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
     aborted = true;
     bar.stop();
     console.log('\n  Interrupted — cleaning up...');
-    closeLbug()
+    closeFalkor()
       .catch(() => {})
       .finally(() => process.exit(130));
   };
@@ -168,7 +169,8 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
 
   const t0 = Date.now();
 
-  // ── Run shared analysis orchestrator ───────────────────────────────
+  const falkorConfig = await loadConfig(options?.config);
+
   try {
     const result = await runFullAnalysis(
       repoPath,
@@ -177,6 +179,7 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
         embeddings: options?.embeddings,
         skipGit: options?.skipGit,
         skipAgentsMd: options?.skipAgentsMd,
+        falkorConfig,
       },
       {
         onProgress: (_phase, percent, message) => {
@@ -194,8 +197,6 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
       console.error = origError;
       bar.stop();
       console.log('  Already up to date\n');
-      // Safe to return without process.exit(0) — the early-return path in
-      // runFullAnalysis never opens LadybugDB, so no native handles prevent exit.
       return;
     }
 
@@ -226,7 +227,7 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
               (count: number) => count >= 5,
             ).length;
           }
-          const { storagePath: sp } = getStoragePaths(repoPath);
+          const sp = getStoragePath(repoPath);
           await generateAIContextFiles(
             repoPath,
             sp,
@@ -287,8 +288,5 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
     return;
   }
 
-  // LadybugDB's native module holds open handles that prevent Node from exiting.
-  // ONNX Runtime also registers native atexit hooks that segfault on some
-  // platforms (#38, #40). Force-exit to ensure clean termination.
   process.exit(0);
 };

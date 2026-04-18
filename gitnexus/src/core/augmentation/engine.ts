@@ -24,7 +24,6 @@ import { listRegisteredRepos } from '../../storage/repo-manager.js';
 async function findRepoForCwd(cwd: string): Promise<{
   name: string;
   storagePath: string;
-  lbugPath: string;
 } | null> {
   try {
     const entries = await listRegisteredRepos({ validate: true });
@@ -66,7 +65,6 @@ async function findRepoForCwd(cwd: string): Promise<{
     return {
       name: bestMatch.name,
       storagePath: bestMatch.storagePath,
-      lbugPath: path.join(bestMatch.storagePath, 'lbug'),
     };
   } catch {
     return null;
@@ -92,19 +90,16 @@ export async function augment(pattern: string, cwd?: string): Promise<string> {
     const repo = await findRepoForCwd(workDir);
     if (!repo) return '';
 
-    // Lazy-load lbug adapter (skip unnecessary init)
-    const { initLbug, executeQuery, isLbugReady } = await import('../lbug/pool-adapter.js');
-    const { searchFTSFromLbug } = await import('../search/bm25-index.js');
+    const { initFalkor, executeQuery, isFalkorReady } = await import('../falkor/falkor-adapter.js');
+    const { searchFTSFromFalkor } = await import('../search/bm25-index.js');
 
     const repoId = repo.name.toLowerCase();
 
-    // Init LadybugDB if not already
-    if (!isLbugReady(repoId)) {
-      await initLbug(repoId, repo.lbugPath);
+    if (!isFalkorReady()) {
+      await initFalkor();
     }
 
-    // Step 1: BM25 search (fast, no embeddings)
-    const bm25Results = await searchFTSFromLbug(pattern, 10, repoId);
+    const bm25Results = await searchFTSFromFalkor(repoId, pattern, 10);
 
     if (bm25Results.length === 0) return '';
 

@@ -5,7 +5,7 @@ import { ProcessDetectionResult } from '../core/ingestion/process-processor.js';
 // CLI-specific: in-memory result with graph + detection results
 export interface PipelineResult {
   graph: KnowledgeGraph;
-  /** Absolute path to the repo root — used for lazy file reads during LadybugDB loading */
+  /** Absolute path to the repo root — used for lazy file reads during FalkorDB loading */
   repoPath: string;
   /** Total files scanned (for stats) */
   totalFileCount: number;

@@ -1,7 +1,7 @@
 /**
  * Eval Server — Lightweight HTTP server for SWE-bench evaluation
  *
- * Keeps LadybugDB warm in memory so tool calls from the agent are near-instant.
+ * Keeps FalkorDB warm in memory so tool calls from the agent are near-instant.
  * Designed to run inside Docker containers during SWE-bench evaluation.
  *
  * KEY DESIGN: Returns LLM-friendly text, not raw JSON.
@@ -430,7 +430,7 @@ export async function evalServerCommand(options?: EvalServerOptions): Promise<vo
       console.error(`  Auto-shutdown after ${idleTimeoutSec}s idle`);
     }
     try {
-      // Use fd 1 directly — LadybugDB captures process.stdout (#324)
+      // Use fd 1 directly — FalkorDB captures process.stdout (#324)
       writeSync(1, `GITNEXUS_EVAL_SERVER_READY:${port}\n`);
     } catch {
       // stdout may not be available (e.g., broken pipe)
